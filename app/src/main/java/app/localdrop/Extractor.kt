@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -316,7 +317,11 @@ class Extractor(private val context: Context) {
         } ?: error("Wi-Fi network required")
         return http.newBuilder()
             .socketFactory(wifi.socketFactory)
-            .dns { hostname -> wifi.getAllByName(hostname).toList() }
+            // OkHttp 4.x Dns is a plain Kotlin interface: no SAM lambda.
+            .dns(object : Dns {
+                override fun lookup(hostname: String) =
+                    wifi.getAllByName(hostname).toList()
+            })
             .build()
     }
 
@@ -384,8 +389,9 @@ class Extractor(private val context: Context) {
         val filter = "scale=$canvasW:$canvasH:force_original_aspect_ratio=decrease," +
             "pad=$canvasW:$canvasH:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=30,format=yuv420p"
         val args = mutableListOf("-y", "-f", "concat", "-safe", "0", "-i", listFile.absolutePath)
-        if (audioFile != null) {
-            args += listOf("-i", audioFile.absolutePath)
+        val audio = audioFile
+        if (audio != null) {
+            args += listOf("-i", audio.absolutePath)
         } else {
             args += listOf("-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100")
         }
@@ -453,14 +459,13 @@ class Extractor(private val context: Context) {
         require(input.isFile && input.length() > 0) { "Copied video is empty" }
         onProgress(30)
         val retriever = MediaMetadataRetriever()
-        val durationSec: Double
-        try {
+        val durationSec: Double = try {
             retriever.setDataSource(input.absolutePath)
             val hasAudio = retriever.extractMetadata(
                 MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) == "yes"
             if (!hasAudio)
                 throw IllegalStateException("هذا الفيديو لا يحتوي على صوت يمكن استخراجه.")
-            durationSec = (retriever.extractMetadata(
+            (retriever.extractMetadata(
                 MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0) / 1000.0
         } finally {
             retriever.release()
@@ -667,7 +672,6 @@ class Extractor(private val context: Context) {
 
     private companion object {
         // Desktop UA: TikTok serves the full post page (with imagePost) to it.
-        const val USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        const val USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     }
 }
