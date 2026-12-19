@@ -65,6 +65,16 @@ class Store(private val context: Context) {
             mp3=c.mp3, fallback=p.fallback, folder=folder,
             thumbnail=p.thumbnail,qualityLabel=c.label,estimatedBytes=c.estimatedBytes))
     }
+    /** Queue converting a video already on the device to MP3. The picked
+     *  content URI is the job's url; audio always publishes to Downloads. */
+    @Synchronized fun addLocal(title: String, uri: String, estimatedBytes: Long) {
+        val choice = Choice(MediaRules.LOCAL_MP3_SELECTOR, "MP3 · من الجهاز", true, estimatedBytes)
+        AppAnalytics.downloadStarted(context,
+            Preview(uri, title, "", 0, listOf(choice), false), choice)
+        commit(mutable.value + Download(url=uri, title=title,
+            selector=MediaRules.LOCAL_MP3_SELECTOR, mp3=true, fallback=false,
+            folder="Downloads", qualityLabel=choice.label, estimatedBytes=estimatedBytes))
+    }
     @Synchronized fun change(id: String, save: Boolean = true, fn: (Download) -> Download) {
         val list = mutable.value.map { if (it.id == id) fn(it) else it }
         if (save) commit(list) else mutable.value = list
