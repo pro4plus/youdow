@@ -161,6 +161,12 @@ object LinkRules {
         val s = errors.ifBlank { raw }
         return when {
             "no space left on device" in raw || "enospc" in raw -> "المساحة غير كافية لإكمال الدمج أو الحفظ. حرّر مساحة ثم اضغط استئناف."
+            // The app's own Arabic messages (photo posts, on-device conversion)
+            // are already user-facing; keep them as the headline.
+            "لا يحتوي على صوت" in raw -> "هذا الفيديو لا يحتوي على صوت يمكن استخراجه."
+            "تعذر قراءة منشور الصور" in raw -> "تعذر قراءة منشور الصور من تيك توك. حدّث أداة التنزيل ثم أعد المحاولة."
+            "تعذر فتح الفيديو المختار" in raw -> "تعذر فتح الفيديو المختار. اختره مجددًا من الجهاز."
+            "wi-fi network required" in raw -> "يلزم اتصال واي فاي. اتصل ثم اضغط استئناف."
             "postprocessing" in s || "conversion failed" in s ->
                 "فشلت معالجة الملف بعد التنزيل (دمج أو تحويل). ملفات المحاولة محفوظة داخل التطبيق. انسخ التفاصيل لتحديد السبب، أو اضغط استئناف لإعادة المحاولة."
             "drm" in s -> "الفيديو محمي بنظام DRM ولا يمكن تنزيله."
