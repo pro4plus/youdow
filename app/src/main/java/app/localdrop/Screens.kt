@@ -2,9 +2,12 @@ package app.localdrop
 
 import android.app.Activity
 import android.content.ClipboardManager
+import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -41,6 +44,9 @@ import kotlinx.coroutines.withContext
 import java.util.Locale
 
 private fun platform(url: String): String = LinkRules.platformName(url)
+/** Platform label for a history row; on-device conversions have no platform. */
+private fun platformLabel(d: Download): String =
+    if (d.selector == MediaRules.LOCAL_MP3_SELECTOR) "من الجهاز" else platform(d.url)
 private fun sizeLabel(bytes: Long): String = when {
     bytes <= 0 -> "الحجم غير متاح"
     bytes >= 1_073_741_824 -> String.format(Locale.US,"%.1f غيغابايت",bytes/1_073_741_824.0)
@@ -82,7 +88,8 @@ private fun speedLabel(bytesPerSec: Long): String {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun AppScreen(incoming: String,clip: String?,permissionError: String,onClip: (String)->Unit,
-                       onDismissClip: ()->Unit,enqueue: (Preview,Choice)->Unit) {
+                       onDismissClip: ()->Unit,enqueue: (Preview,Choice)->Unit,
+                       enqueueLocal: (String,String,Long)->Unit) {
     val context=LocalContext.current
     // Download entry point: show the interstitial first, then enqueue.
     // The download always starts, even if no ad is ready.
@@ -95,6 +102,38 @@ internal fun AppScreen(incoming: String,clip: String?,permissionError: String,on
     val extractorStatus by context.app.engine.updateStatus.collectAsStateWithLifecycle()
     val scope=rememberCoroutineScope()
     var tab by rememberSaveable { mutableIntStateOf(0) }
+    // Convert an on-device video to MP3: pick it, then the same
+    // ad-then-enqueue flow as a download.
+    val pickVideo = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            // Keep read access so a queued or paused conversion can resume.
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            scope.launch {
+                val (name, size) = withContext(Dispatchers.IO) {
+                    var n = ""; var s = -1L
+                    runCatching {
+                        context.contentResolver.query(uri,
+                            arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                            null, null, null)?.use { c ->
+                            if (c.moveToFirst()) {
+                                n = c.getString(0).orEmpty()
+                                if (!c.isNull(1)) s = c.getLong(1)
+                            }
+                        }
+                    }
+                    n to s
+                }
+                tab = 2
+                val start = { enqueueLocal(MediaRules.localTitle(name), uri.toString(), size) }
+                val act = context as? Activity
+                if (act != null) AdsManager.showAfterDownload(act) { start() } else start()
+            }
+        }
+    }
     var input by rememberSaveable { mutableStateOf("") }
     var preview by remember { mutableStateOf<Preview?>(null) }
     var busy by remember { mutableStateOf(false) }
@@ -163,6 +202,7 @@ internal fun AppScreen(incoming: String,clip: String?,permissionError: String,on
                     }) },
                     onClip={onClip(it)},onDismissClip=onDismissClip,
                     onOpenPlatform={ url -> browserStart=url;AppAnalytics.browserOpened(context,url);browser=true },
+                    onConvert={ pickVideo.launch(arrayOf("video/*")) },
                     onShowAll={tab=2},onOpenDetail={detailId=it})
                 2 -> DownloadsTab(downloads,filter,{filter=it},permissionError,
                     onOpenDetail={detailId=it},onOpenPlayer={player=it})
@@ -187,9 +227,13 @@ internal fun AppScreen(incoming: String,clip: String?,permissionError: String,on
                 FailurePanel(error)
                 PrimaryButton("إعادة المحاولة",{inspect(input)},enabled=!busy)
                 // The preview can fail while a direct download still works
-                // (the downloader resolves formats at download time).
+                // (the downloader resolves formats at download time). A photo
+                // post goes straight to slideshow assembly instead.
                 PrimaryButton("تحميل مباشر بأفضل جودة",{
-                    val blind = Preview(input, LinkRules.platformName(input), "", 0,
+                    val blind = if (MediaRules.isPhotoPostUrl(input))
+                        Preview(MediaRules.videoUrl(input), LinkRules.platformName(input), "", 0,
+                            listOf(Choice(MediaRules.SLIDESHOW_SELECTOR, "فيديو صور · MP4")), false)
+                    else Preview(input, LinkRules.platformName(input), "", 0,
                         listOf(Choice("best", "أفضل جودة · تلقائي")), false)
                     sheet = false; browser = false; tab = 2
                     startDownload(blind, blind.choices.first())
@@ -205,7 +249,8 @@ internal fun AppScreen(incoming: String,clip: String?,permissionError: String,on
 @Composable private fun HomeTab(input: String,onInput: (String)->Unit,busy: Boolean,clip: String?,
                                permissionError: String,error: String,downloads: List<Download>,
                                onPaste: ()->Unit,onClip: (String)->Unit,onDismissClip: ()->Unit,
-                               onOpenPlatform: (String)->Unit,onShowAll: ()->Unit,onOpenDetail: (String)->Unit) {
+                               onOpenPlatform: (String)->Unit,onConvert: ()->Unit,
+                               onShowAll: ()->Unit,onOpenDetail: (String)->Unit) {
     val active = downloads.filter { it.status in listOf(Status.RUNNING,Status.SAVING,Status.QUEUED,Status.PAUSED) }
         .sortedByDescending { it.created }.firstOrNull()
     LazyColumn(Modifier.widthIn(max=600.dp).fillMaxWidth(),
@@ -243,10 +288,28 @@ internal fun AppScreen(incoming: String,clip: String?,permissionError: String,on
             }
         } }
         item { Text("افتح موقعًا في المتصفح",style=MaterialTheme.typography.titleMedium) }
-        item { Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+        item { Row(Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement=Arrangement.spacedBy(8.dp)) {
             listOf("YouTube" to "https://m.youtube.com","TikTok" to "https://www.tiktok.com",
                 "Instagram" to "https://www.instagram.com","Facebook" to "https://m.facebook.com"
             ).forEach { (label,url) -> Pill(label,false) { onOpenPlatform(url) } }
+        } }
+        item { Panel {
+            Row(verticalAlignment=Alignment.CenterVertically,
+                horizontalArrangement=Arrangement.spacedBy(12.dp)) {
+                Surface(color=Palette.Elevated,shape=CircleShape,modifier=Modifier.size(48.dp),
+                    contentColor=Palette.Accent) {
+                    Box(contentAlignment=Alignment.Center) {
+                        LineIcon(R.drawable.ui_music,tint=Palette.Accent)
+                    }
+                }
+                Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(4.dp)) {
+                    Text("تحويل فيديو من الجهاز إلى صوت",style=MaterialTheme.typography.titleMedium)
+                    Text("اختر فيديو من هاتفك وسنستخرج صوته بصيغة MP3",
+                        color=Palette.Muted,style=MaterialTheme.typography.bodySmall)
+                }
+            }
+            PrimaryButton("اختر فيديو",onClick=onConvert,icon=R.drawable.ui_video)
         } }
         if(permissionError.isNotBlank()) item { Text(permissionError) }
         if(error.isNotBlank()) item { FailurePanel(error) }
@@ -298,7 +361,8 @@ internal fun AppScreen(incoming: String,clip: String?,permissionError: String,on
                         focusedBorderColor=Palette.Accent,unfocusedContainerColor=Palette.Background))
             }
         }
-        item { Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+        item { Row(Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement=Arrangement.spacedBy(8.dp)) {
             listOf("الكل","قيد التحميل","مكتمل","صوت").forEachIndexed { index,label ->
                 Pill(label,filter==index) { onFilter(index) }
             }
@@ -363,7 +427,7 @@ internal fun AppScreen(incoming: String,clip: String?,permissionError: String,on
             Thumbnail(d.thumbnail,Modifier.size(56.dp))
             Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(4.dp)) {
                 Text(d.title,maxLines=1,overflow=TextOverflow.Ellipsis,style=MaterialTheme.typography.titleMedium)
-                Text("${quality(d)} · ${platform(d.url)} · ${compactSize(actualSize)}",color=Palette.Muted,
+                Text("${quality(d)} · ${platformLabel(d)} · ${compactSize(actualSize)}",color=Palette.Muted,
                     style=MaterialTheme.typography.bodySmall)
             }
             IconButton(onClick={
@@ -421,13 +485,14 @@ internal fun AppScreen(incoming: String,clip: String?,permissionError: String,on
         }
         lastBytes = downloaded; lastTime = now
     }
+    val converting = d.selector == MediaRules.LOCAL_MP3_SELECTOR
     val statusTitle = when(d.status) {
-        Status.RUNNING -> "جارِ التحميل"
+        Status.RUNNING -> if (converting) "جارٍ التحويل" else "جارِ التحميل"
         Status.QUEUED -> "في الانتظار"
         Status.SAVING -> "جارٍ الحفظ"
         Status.PAUSED -> "متوقف مؤقتًا"
-        Status.COMPLETE -> "اكتمل التحميل"
-        Status.FAILED -> "تعذر التحميل"
+        Status.COMPLETE -> if (converting) "اكتمل التحويل" else "اكتمل التحميل"
+        Status.FAILED -> if (converting) "تعذر التحويل" else "تعذر التحميل"
         Status.CANCELED -> "ملغى"
     }
     Column(Modifier.fillMaxSize().background(Palette.Background).verticalScroll(rememberScrollState())
@@ -445,7 +510,7 @@ internal fun AppScreen(incoming: String,clip: String?,permissionError: String,on
         Column(horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(4.dp)) {
             Text(d.title,style=MaterialTheme.typography.titleLarge,maxLines=2,overflow=TextOverflow.Ellipsis,
                 textAlign=TextAlign.Center)
-            Text(platform(d.url),color=Palette.Muted)
+            Text(platformLabel(d),color=Palette.Muted)
         }
         Row(horizontalArrangement=Arrangement.spacedBy(12.dp)) {
             StatBox("السرعة",speedLabel(speed),Modifier.weight(1f))
