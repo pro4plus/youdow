@@ -35,6 +35,66 @@ class MediaRulesTest {
         assertNull(MediaRules.photoUrlInError("ERROR: Video unavailable"))
     }
 
+    @Test fun detectsTikTokShortLinks() {
+        // The exact link form that failed on the user's phone in v2.3.
+        assertTrue(MediaRules.isShortLink("https://vt.tiktok.com/ZSGgJtCNU/"))
+        assertTrue(MediaRules.isShortLink("https://vm.tiktok.com/ZMabc123/"))
+        assertTrue(MediaRules.isShortLink("https://www.tiktok.com/t/ZTRabc123/"))
+        assertFalse(MediaRules.isShortLink(
+            "https://www.tiktok.com/@user9401805143695/photo/7702906132762856711?_r=1&_t=ZS-9CMx0YepMEm"))
+        assertFalse(MediaRules.isShortLink("https://www.tiktok.com/@user/video/123"))
+        assertFalse(MediaRules.isShortLink("https://example.com/t/abc"))
+        assertFalse(MediaRules.isShortLink("not a url"))
+    }
+
+    @Test fun canonicalPhotoUrlFromShortLinkRedirect() {
+        // vt.tiktok.com/ZSGgJtCNU/ 301-redirects to this canonical form.
+        val canonical =
+            "https://www.tiktok.com/@user9401805143695/photo/7702906132762856711?_r=1&_t=ZS-9CMx0YepMEm"
+        assertTrue(MediaRules.isPhotoPostUrl(canonical))
+        // The /video/ form drops share parameters for yt-dlp.
+        assertEquals("https://www.tiktok.com/@user9401805143695/video/7702906132762856711",
+            MediaRules.videoUrl(canonical))
+    }
+
+    @Test fun unsupportedTikTokLinkNeedsPhotoRescue() {
+        val short = "https://vt.tiktok.com/ZSGgJtCNU/"
+        // The exact failure the user saw: generic extractor, Unsupported URL.
+        val error = "WARNING: [generic] Falling back on generic information extractor\n" +
+            "ERROR: Unsupported URL: https://vt.tiktok.com/ZSGgJtCNU/"
+        assertTrue(MediaRules.looksUnsupported(error))
+        assertTrue(MediaRules.needsPhotoRescue(short, error))
+        assertTrue(MediaRules.needsPhotoRescue("https://www.tiktok.com/t/ZTRabc/",
+            "ERROR: Unsupported URL: https://www.tiktok.com/t/ZTRabc/"))
+        // Other failures keep their own classification; no rescue.
+        assertFalse(MediaRules.needsPhotoRescue(short, "ERROR: This video is private"))
+        assertFalse(MediaRules.needsPhotoRescue("https://example.com/v/1",
+            "ERROR: Unsupported URL: https://example.com/v/1"))
+        assertFalse(MediaRules.looksUnsupported("ERROR: Video unavailable"))
+        assertFalse(MediaRules.looksUnsupported(null))
+    }
+
+    @Test fun canonicalCandidatesAreOrderedAndTikTokOnly() {
+        val short = "https://vt.tiktok.com/ZSGgJtCNU/"
+        val canonical =
+            "https://www.tiktok.com/@user9401805143695/photo/7702906132762856711?_r=1&_t=ZS-9CMx0YepMEm"
+        // Error-recovered URL first, then redirect-resolved, then original.
+        assertEquals(listOf(canonical, short),
+            MediaRules.canonicalCandidates(short,
+                "ERROR: Unsupported URL: $canonical", canonical))
+        // No URL in the error: resolved canonical, then the short link.
+        assertEquals(listOf(canonical, short),
+            MediaRules.canonicalCandidates(short,
+                "ERROR: Unsupported URL: $short", canonical))
+        // Redirect resolution failed too: the original link is still tried
+        // (fetching it follows the redirect at the HTTP layer).
+        assertEquals(listOf(short),
+            MediaRules.canonicalCandidates(short, "ERROR: Unsupported URL: $short", null))
+        // A non-TikTok URL is never fetched as a candidate.
+        assertEquals(listOf(short),
+            MediaRules.canonicalCandidates(short, null, "https://example.com/photo/1"))
+    }
+
     @Test fun splitsAudioDurationAcrossImages() {
         assertEquals(3.0, MediaRules.perImageSeconds(30.0, 10), 0.001)
         assertEquals(0.7, MediaRules.perImageSeconds(7.0, 10), 0.001)
