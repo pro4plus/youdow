@@ -732,7 +732,7 @@ class Extractor(private val context: Context) {
         }
         val output = File(dir,"result.txt").readLines().lastOrNull { it.isNotBlank() }
             ?: error("No output file")
-        File(output).also { require(it.isFile && it.length()>0 && it.canonicalFile.parentFile == dir.canonicalFile) }
+        return File(output).also { require(it.isFile && it.length()>0 && it.canonicalFile.parentFile == dir.canonicalFile) }
     }
     fun stop(id: String) {
         YoutubeDL.getInstance().destroyProcessById(id)
