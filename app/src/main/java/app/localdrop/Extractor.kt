@@ -1,8 +1,13 @@
 package app.localdrop
 
 import android.content.Context
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import com.yausername.ffmpeg.FFmpeg
@@ -13,18 +18,33 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import org.schabi.newpipe.extractor.NewPipe
 import org.schabi.newpipe.extractor.ServiceList
 import org.schabi.newpipe.extractor.downloader.Downloader
-import org.schabi.newpipe.extractor.downloader.Request
+import org.schabi.newpipe.extractor.downloader.Request as NewPipeRequest
 import org.schabi.newpipe.extractor.downloader.Response
 import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import java.io.File
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+
+/** What a TikTok photo post page carries: the images yt-dlp throws away,
+ *  plus the sound it would have returned on its own. */
+private data class PhotoPost(
+    val title: String,
+    val thumbnail: String,
+    val imageUrls: List<String>,
+    val imageWidth: Int,
+    val imageHeight: Int,
+    val musicUrl: String,
+    val musicDurationSec: Long,
+)
 
 class Extractor(private val context: Context) {
     // Keep updates from replacing the extractor while it is executing.
@@ -33,6 +53,11 @@ class Extractor(private val context: Context) {
     private val updatePrefs = context.getSharedPreferences("extractor_updates",Context.MODE_PRIVATE)
     private val mutableUpdateStatus = MutableStateFlow(updatePrefs.getString("status","سيُفحص تحديث الأداة تلقائيًا عند أول استخدام.")!!)
     val updateStatus = mutableUpdateStatus.asStateFlow()
+    // FFmpeg child processes by job id, so pause/cancel can stop them the
+    // same way YoutubeDL.destroyProcessById stops yt-dlp.
+    private val ffmpegProcesses = ConcurrentHashMap<String, Process>()
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(30,TimeUnit.SECONDS).readTimeout(60,TimeUnit.SECONDS).build()
     private fun status(text: String) {
         mutableUpdateStatus.value=text
         updatePrefs.edit().putString("status",text).apply()
@@ -44,7 +69,7 @@ class Extractor(private val context: Context) {
         NewPipe.init(object : Downloader() {
             val client = OkHttpClient.Builder().connectTimeout(30,TimeUnit.SECONDS)
                 .readTimeout(45,TimeUnit.SECONDS).build()
-            override fun execute(request: Request): Response {
+            override fun execute(request: NewPipeRequest): Response {
                 val b = okhttp3.Request.Builder().url(request.url())
                 request.headers().forEach { (k,v) -> v.forEach { b.addHeader(k,it) } }
                 val body = request.dataToSend()?.toRequestBody()
@@ -101,10 +126,40 @@ class Extractor(private val context: Context) {
             ) else listOf(Choice("best", "ملف مباشر · ${ext.uppercase()}"))
             return@withLock Preview(url, LinkRules.directTitle(url), "", 0, choices, false)
         }
+        // TikTok photo post: yt-dlp rejects /photo/ links and returns only
+        // the sound for the /video/ form. Read the images from the page.
+        if (MediaRules.isPhotoPostUrl(url)) {
+            try {
+                return@withLock inspectPhotoPost(url)
+            } catch(e: Exception) {
+                if(e is kotlinx.coroutines.CancellationException) throw e
+                // Page unreadable (captcha, layout change): the sound alone
+                // is still better than a dead end.
+                return@withLock inspectOnce(MediaRules.videoUrl(url))
+            }
+        }
         try {
-            inspectOnce(url)
+            val p = inspectOnce(url)
+            // Audio-only TikTok result = a photo post reached through its
+            // /video/ link or a short link that resolved there. Upgrade it
+            // to the slideshow when the page carries the images.
+            if (MediaRules.isTikTokHost(url) && p.choices.all { it.selector == "bestaudio" }) {
+                try { return@withLock inspectPhotoPost(url) }
+                catch(e: Exception) {
+                    if(e is kotlinx.coroutines.CancellationException) throw e
+                }
+            }
+            p
         } catch(e: Exception) {
             if(e is kotlinx.coroutines.CancellationException) throw e
+            // Short link to a photo post: yt-dlp followed the redirect and
+            // printed the canonical /photo/ URL in its "Unsupported URL" error.
+            MediaRules.photoUrlInError(e.message.orEmpty())?.let { photoUrl ->
+                try { return@withLock inspectPhotoPost(photoUrl) }
+                catch(photoError: Exception) {
+                    if(photoError is kotlinx.coroutines.CancellationException) throw photoError
+                }
+            }
             var lastError: Exception = e
             // "No formats" usually means the bundled extractor is outdated for
             // this site. Update it now and retry once, instead of telling the
@@ -133,6 +188,348 @@ class Extractor(private val context: Context) {
     private fun inspectOnce(url: String): Preview {
         val r = base(url).apply { addOption("--dump-single-json"); addOption("--skip-download") }
         return preview(url, JSONObject(YoutubeDL.getInstance().execute(r, "inspect").out), false)
+    }
+
+    // ---- TikTok photo posts -------------------------------------------------
+
+    private fun inspectPhotoPost(url: String): Preview {
+        val post = fetchPhotoPost(url, http)
+        val choices = listOf(
+            Choice(MediaRules.SLIDESHOW_SELECTOR, "فيديو صور · MP4"),
+            Choice("bestaudio", "صوت · MP3", true),
+        )
+        return Preview(MediaRules.videoUrl(url), post.title, post.thumbnail,
+            post.musicDurationSec, choices, false)
+    }
+
+    /** Fetch the post page and pull the image list + sound out of its
+     *  rehydration JSON. The /video/ form of the URL is the one that carries
+     *  imagePost; the /photo/ form is tried as a fallback. */
+    private fun fetchPhotoPost(url: String, client: OkHttpClient): PhotoPost {
+        val candidates = listOf(MediaRules.videoUrl(url), url).distinct()
+        var lastError: Exception? = null
+        for (candidate in candidates) {
+            try {
+                val html = getText(client, candidate)
+                return parsePhotoPost(html)
+            } catch(e: Exception) {
+                if(e is kotlinx.coroutines.CancellationException) throw e
+                lastError = e
+            }
+        }
+        throw IllegalStateException("تعذر قراءة منشور الصور من تيك توك.", lastError)
+    }
+
+    private fun parsePhotoPost(html: String): PhotoPost {
+        val marker = "__UNIVERSAL_DATA_FOR_REHYDRATION__"
+        val at = html.indexOf(marker)
+        require(at >= 0) { "rehydration data not found" }
+        val jsonStart = html.indexOf('>', at) + 1
+        val jsonEnd = html.indexOf("</script>", jsonStart)
+        require(jsonStart > 0 && jsonEnd > jsonStart) { "rehydration data malformed" }
+        val root = JSONObject(html.substring(jsonStart, jsonEnd))
+        val item = findPhotoItem(root, 0) ?: error("imagePost not found")
+        val imagePost = item.getJSONObject("imagePost")
+        val images = imagePost.optJSONArray("images") ?: JSONArray()
+        val urls = mutableListOf<String>()
+        var width = 0
+        var height = 0
+        for (i in 0 until images.length()) {
+            val image = images.optJSONObject(i) ?: continue
+            val list = image.optJSONObject("imageURL")?.optJSONArray("urlList")
+            val first = (0 until (list?.length() ?: 0))
+                .mapNotNull { list?.optString(it)?.takeIf { u -> u.startsWith("http") } }
+                .firstOrNull()
+            if (first != null) {
+                urls += first
+                if (width == 0) {
+                    width = image.optInt("imageWidth")
+                    height = image.optInt("imageHeight")
+                }
+            }
+        }
+        require(urls.isNotEmpty()) { "photo post has no images" }
+        val music = item.optJSONObject("music")
+        val title = item.optString("desc").ifBlank { imagePost.optString("title") }
+            .ifBlank { "منشور صور تيك توك" }
+        val cover = item.optJSONObject("video")?.optString("cover").orEmpty()
+        return PhotoPost(
+            title = title,
+            thumbnail = cover.ifBlank { urls.first() },
+            imageUrls = urls,
+            imageWidth = width,
+            imageHeight = height,
+            musicUrl = music?.optString("playUrl").orEmpty(),
+            musicDurationSec = music?.optLong("duration") ?: 0,
+        )
+    }
+
+    /** Depth-bounded search for the item object that owns imagePost, so a
+     *  scope rename in TikTok's page JSON does not break extraction. */
+    private fun findPhotoItem(node: Any?, depth: Int): JSONObject? {
+        if (depth > 8) return null
+        return when (node) {
+            is JSONObject -> {
+                val images = node.optJSONObject("imagePost")?.optJSONArray("images")
+                if (images != null && images.length() > 0) node
+                else node.keys().asSequence()
+                    .firstNotNullOfOrNull { findPhotoItem(node.opt(it), depth + 1) }
+            }
+            is JSONArray -> (0 until node.length()).asSequence()
+                .firstNotNullOfOrNull { findPhotoItem(node.opt(it), depth + 1) }
+            else -> null
+        }
+    }
+
+    private fun getText(client: OkHttpClient, url: String): String {
+        val request = Request.Builder().url(url)
+            .header("User-Agent", USER_AGENT)
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .build()
+        return client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) error("HTTP ${response.code} for photo post page")
+            response.body?.string() ?: error("Empty photo post page")
+        }
+    }
+
+    private fun downloadToFile(client: OkHttpClient, url: String, target: File) {
+        val request = Request.Builder().url(url)
+            .header("User-Agent", USER_AGENT)
+            .header("Referer", "https://www.tiktok.com/")
+            .build()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) error("HTTP ${response.code} downloading $url")
+            val body = response.body ?: error("Empty response downloading $url")
+            target.outputStream().use { out -> body.byteStream().use { it.copyTo(out) } }
+        }
+        require(target.isFile && target.length() > 0) { "Downloaded file is empty: $url" }
+    }
+
+    /** OkHttp bound to the Wi-Fi network when Wi-Fi-only is on, so slideshow
+     *  media cannot fall back to cellular the way yt-dlp's --source-address
+     *  prevents it for normal downloads. */
+    private fun mediaClient(): OkHttpClient {
+        if (!context.app.store.wifiOnly) return http
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        val wifi = cm.allNetworks.firstOrNull { network ->
+            cm.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        } ?: error("Wi-Fi network required")
+        return http.newBuilder()
+            .socketFactory(wifi.socketFactory)
+            .dns { hostname -> wifi.getAllByName(hostname).toList() }
+            .build()
+    }
+
+    private fun requireStillRunning(id: String) {
+        if (context.app.store.get(id)?.status != Status.RUNNING)
+            throw YoutubeDL.CanceledException()
+    }
+
+    /** Download the post's images and sound, then assemble an MP4 slideshow:
+     *  every image shown for an equal share of the sound (3s each when the
+     *  post has no usable sound). Caller holds lock. */
+    private fun downloadSlideshow(d: Download, dir: File, onProgress: (Int) -> Unit): File {
+        val client = mediaClient()
+        val post = fetchPhotoPost(d.url, client)
+        onProgress(5)
+        val imageFiles = post.imageUrls.mapIndexed { index, imageUrl ->
+            requireStillRunning(d.id)
+            val temp = File(dir, "img-%03d.part".format(Locale.US, index))
+            downloadToFile(client, imageUrl, temp)
+            val named = File(dir, "img-%03d.%s".format(Locale.US, index, sniffImageExt(temp)))
+            require(temp.renameTo(named)) { "Cannot stage slideshow image $index" }
+            onProgress(5 + 35 * (index + 1) / post.imageUrls.size)
+            named
+        }
+        // Sound: the page's own play URL first, yt-dlp's audio format as a
+        // fallback, a silent slideshow last — the user still gets the video.
+        var audioFile: File? = null
+        if (post.musicUrl.startsWith("http")) {
+            val target = File(dir, "audio.m4a")
+            audioFile = runCatching { downloadToFile(client, post.musicUrl, target); target }
+                .getOrNull()
+        }
+        if (audioFile == null) {
+            requireStillRunning(d.id)
+            audioFile = runCatching {
+                val r = base(d.url).apply {
+                    addOption("-f", "bestaudio/best")
+                    addOption("-o", File(dir, "audio.%(ext)s").absolutePath)
+                    addOption("--newline"); addOption("--progress")
+                }
+                YoutubeDL.getInstance().execute(r, d.id) { _, _, _ -> }
+                dir.listFiles()?.firstOrNull { it.name.startsWith("audio.") && it.length() > 0 }
+            }.getOrNull()
+        }
+        onProgress(45)
+        val audioSeconds = audioFile?.let { probeDurationSec(it) }
+            ?.takeIf { it > 0 } ?: post.musicDurationSec.toDouble()
+        val perImage = MediaRules.perImageSeconds(audioSeconds, imageFiles.size)
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            .also { BitmapFactory.decodeFile(imageFiles.first().absolutePath, it) }
+        val (canvasW, canvasH) = MediaRules.canvasSize(
+            if (bounds.outWidth > 0) bounds.outWidth else post.imageWidth,
+            if (bounds.outHeight > 0) bounds.outHeight else post.imageHeight)
+        // Concat demuxer: mixed image formats are fine, each entry carries
+        // its display duration; the last file repeats (demuxer quirk).
+        val listFile = File(dir, "slides.txt")
+        listFile.writeText(buildString {
+            imageFiles.forEach { file ->
+                append("file '${file.name}'\n")
+                append("duration %.3f\n".format(Locale.US, perImage))
+            }
+            append("file '${imageFiles.last().name}'\n")
+        })
+        val output = File(dir, "media.mp4")
+        val filter = "scale=$canvasW:$canvasH:force_original_aspect_ratio=decrease," +
+            "pad=$canvasW:$canvasH:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=30,format=yuv420p"
+        val args = mutableListOf("-y", "-f", "concat", "-safe", "0", "-i", listFile.absolutePath)
+        if (audioFile != null) {
+            args += listOf("-i", audioFile.absolutePath)
+        } else {
+            args += listOf("-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100")
+        }
+        args += listOf("-vf", filter, "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+            "-c:a", "aac", "-b:a", "160k", "-shortest", "-movflags", "+faststart",
+            output.absolutePath)
+        val totalSeconds = if (audioFile != null && audioSeconds > 0)
+            minOf(audioSeconds, perImage * imageFiles.size) else perImage * imageFiles.size
+        runFfmpeg(d.id, dir, args, totalSeconds, 45, 54, onProgress)
+        require(output.isFile && output.length() > 0) { "Slideshow assembly produced no file" }
+        return output
+    }
+
+    private fun sniffImageExt(file: File): String {
+        val head = ByteArray(12)
+        val read = file.inputStream().use { it.read(head) }
+        fun bytes(vararg values: Int) = values.indices.all { head[it] == values[it].toByte() }
+        return when {
+            read >= 3 && bytes(0xFF, 0xD8, 0xFF) -> "jpg"
+            read >= 4 && bytes(0x89, 0x50, 0x4E, 0x47) -> "png"
+            read >= 12 && String(head, 0, 4) == "RIFF" && String(head, 8, 4) == "WEBP" -> "webp"
+            else -> "jpg"
+        }
+    }
+
+    // ---- Convert an on-device video to MP3 ----------------------------------
+
+    /** Copy the picked video into private staging, then extract its audio
+     *  as MP3 with the bundled FFmpeg. Caller holds lock. */
+    private fun convertLocal(d: Download, dir: File, onProgress: (Int) -> Unit): File {
+        val uri = Uri.parse(d.url)
+        val resolver = context.contentResolver
+        var displayName = ""
+        var size = -1L
+        runCatching {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    displayName = cursor.getString(0).orEmpty()
+                    if (!cursor.isNull(1)) size = cursor.getLong(1)
+                }
+            }
+        }
+        val ext = displayName.substringAfterLast(".", "")
+            .lowercase().takeIf { it.length in 2..5 }
+            ?: MimeTypeMap.getSingleton().getExtensionFromMimeType(resolver.getType(uri))
+            ?: "mp4"
+        val input = File(dir, "input.$ext")
+        val source = resolver.openInputStream(uri)
+            ?: throw IllegalStateException("تعذر فتح الفيديو المختار. اختره مجددًا من الجهاز.")
+        source.use { stream ->
+            input.outputStream().use { out ->
+                val buffer = ByteArray(128 * 1024)
+                var copied = 0L
+                while (true) {
+                    val read = stream.read(buffer)
+                    if (read < 0) break
+                    out.write(buffer, 0, read)
+                    copied += read
+                    if (copied % (8 * 1024 * 1024) < buffer.size) requireStillRunning(d.id)
+                    if (size > 0) onProgress((30 * copied / size).toInt().coerceIn(0, 30))
+                }
+            }
+        }
+        require(input.isFile && input.length() > 0) { "Copied video is empty" }
+        onProgress(30)
+        val retriever = MediaMetadataRetriever()
+        val durationSec: Double
+        try {
+            retriever.setDataSource(input.absolutePath)
+            val hasAudio = retriever.extractMetadata(
+                MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) == "yes"
+            if (!hasAudio)
+                throw IllegalStateException("هذا الفيديو لا يحتوي على صوت يمكن استخراجه.")
+            durationSec = (retriever.extractMetadata(
+                MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0) / 1000.0
+        } finally {
+            retriever.release()
+        }
+        val output = File(dir, "media.mp3")
+        runFfmpeg(d.id, dir,
+            listOf("-y", "-i", input.absolutePath, "-vn",
+                "-codec:a", "libmp3lame", "-q:a", "2", output.absolutePath),
+            durationSec, 30, 69, onProgress)
+        require(output.isFile && output.length() > 0) { "MP3 conversion produced no file" }
+        return output
+    }
+
+    private fun probeDurationSec(file: File): Double {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(file.absolutePath)
+            (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull() ?: 0) / 1000.0
+        } catch (e: Exception) {
+            0.0
+        } finally {
+            retriever.release()
+        }
+    }
+
+    // ---- Bundled FFmpeg ------------------------------------------------------
+    // The ffmpeg module only unpacks the binary for yt-dlp's postprocessing;
+    // it exposes no execute API. Run the same binary yt-dlp runs
+    // (nativeLibraryDir/libffmpeg.so) with the same LD_LIBRARY_PATH the
+    // library computes in YoutubeDL.init, so behaviour matches merging/MP3
+    // extraction that already works on the device.
+
+    private fun runFfmpeg(id: String, dir: File, args: List<String>, totalSeconds: Double,
+                          basePercent: Int, spanPercent: Int, onProgress: (Int) -> Unit) {
+        val binary = File(context.applicationInfo.nativeLibraryDir, "libffmpeg.so")
+        require(binary.isFile) { "Bundled FFmpeg binary missing" }
+        val packages = File(File(context.noBackupFilesDir, "youtubedl-android"), "packages")
+        val libraryPath = listOf("python", "ffmpeg", "aria2c")
+            .joinToString(":") { File(packages, "$it/usr/lib").absolutePath }
+        val process = ProcessBuilder(listOf(binary.absolutePath) + args)
+            .directory(dir)
+            .redirectErrorStream(true)
+            .apply {
+                environment()["LD_LIBRARY_PATH"] = libraryPath
+                environment()["TMPDIR"] = context.cacheDir.absolutePath
+            }
+            .start()
+        ffmpegProcesses[id] = process
+        val tail = ArrayDeque<String>()
+        try {
+            process.inputStream.bufferedReader().useLines { lines ->
+                lines.forEach { line ->
+                    tail.addLast(line)
+                    if (tail.size > 60) tail.removeFirst()
+                    if (totalSeconds > 0) {
+                        MediaRules.ffmpegTimeSeconds(line)?.let { elapsed ->
+                            val fraction = (elapsed / totalSeconds).coerceIn(0.0, 1.0)
+                            onProgress(basePercent + (spanPercent * fraction).toInt())
+                        }
+                    }
+                }
+            }
+            val exit = process.waitFor()
+            if (exit != 0) throw IllegalStateException(
+                "ffmpeg exited with code $exit\n" + tail.joinToString("\n"))
+        } finally {
+            ffmpegProcesses.remove(id, process)
+        }
     }
 
     // org.json stays behind this boundary: FormatRules works on plain data.
@@ -187,6 +584,12 @@ class Extractor(private val context: Context) {
     }
     suspend fun download(d: Download, dir: File, onProgress: (Int)->Unit): File = withContext(Dispatchers.IO) { lock.withLock {
         init(); dir.mkdirs()
+        // The two v2.3 job kinds run FFmpeg directly; everything else is the
+        // yt-dlp path below, unchanged.
+        when (d.selector) {
+            MediaRules.SLIDESHOW_SELECTOR -> return@withLock downloadSlideshow(d, dir, onProgress)
+            MediaRules.LOCAL_MP3_SELECTOR -> return@withLock convertLocal(d, dir, onProgress)
+        }
         ensureUpdated()
         val sourceAddress = if(context.app.store.wifiOnly) {
             val cm=context.getSystemService(ConnectivityManager::class.java)
@@ -236,7 +639,10 @@ class Extractor(private val context: Context) {
             ?: error("No output file")
         File(output).also { require(it.isFile && it.length()>0 && it.canonicalFile.parentFile == dir.canonicalFile) }
     } }
-    fun stop(id: String) { YoutubeDL.getInstance().destroyProcessById(id) }
+    fun stop(id: String) {
+        YoutubeDL.getInstance().destroyProcessById(id)
+        ffmpegProcesses.remove(id)?.destroy()
+    }
     private fun fallbackInfo(url: String): JSONObject {
         val info = StreamInfo.getInfo(ServiceList.YouTube,url)
         val formats=JSONArray()
@@ -257,5 +663,11 @@ class Extractor(private val context: Context) {
             put("thumbnail",info.thumbnails.firstOrNull()?.url ?: ""); put("webpage_url",url)
             put("extractor","newpipe"); put("formats",formats)
         }
+    }
+
+    private companion object {
+        // Desktop UA: TikTok serves the full post page (with imagePost) to it.
+        const val USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     }
 }
