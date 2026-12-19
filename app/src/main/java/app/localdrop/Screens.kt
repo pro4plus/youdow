@@ -202,9 +202,11 @@ internal fun AppScreen(incoming: String,clip: String?,permissionError: String,on
                     }) },
                     onClip={onClip(it)},onDismissClip=onDismissClip,
                     onOpenPlatform={ url -> browserStart=url;AppAnalytics.browserOpened(context,url);browser=true },
-                    onConvert={ pickVideo.launch(arrayOf("video/*")) },
                     onShowAll={tab=2},onOpenDetail={detailId=it})
                 2 -> DownloadsTab(downloads,filter,{filter=it},permissionError,
+                    onOpenDetail={detailId=it},onOpenPlayer={player=it})
+                3 -> ConvertTab(downloads,
+                    onConvert={ pickVideo.launch(arrayOf("video/*")) },
                     onOpenDetail={detailId=it},onOpenPlayer={player=it})
                 else -> Column(Modifier.widthIn(max=600.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp),
                     verticalArrangement=Arrangement.spacedBy(20.dp)) { Settings() }
@@ -227,18 +229,20 @@ internal fun AppScreen(incoming: String,clip: String?,permissionError: String,on
                 FailurePanel(error)
                 PrimaryButton("إعادة المحاولة",{inspect(input)},enabled=!busy)
                 // The preview can fail while a direct download still works
-                // (the downloader resolves formats at download time). A photo
-                // post goes straight to slideshow assembly instead.
+                // (the downloader resolves formats at download time). Any
+                // TikTok link goes to slideshow assembly instead — a photo
+                // post behind a short link has no yt-dlp formats at all,
+                // and a normal video falls back to a regular download.
                 PrimaryButton("تحميل مباشر بأفضل جودة",{
-                    val blind = if (MediaRules.isPhotoPostUrl(input))
-                        Preview(MediaRules.videoUrl(input), LinkRules.platformName(input), "", 0,
+                    val blind = if (MediaRules.isTikTokHost(input))
+                        Preview(input, LinkRules.platformName(input), "", 0,
                             listOf(Choice(MediaRules.SLIDESHOW_SELECTOR, "فيديو صور · MP4")), false)
                     else Preview(input, LinkRules.platformName(input), "", 0,
                         listOf(Choice("best", "أفضل جودة · تلقائي")), false)
                     sheet = false; browser = false; tab = 2
                     startDownload(blind, blind.choices.first())
                 },enabled=!busy)
-                TextButton(onClick={sheet=false;browser=false;tab=3},modifier=Modifier.heightIn(min=48.dp)) { Text("فتح الإعدادات") }
+                TextButton(onClick={sheet=false;browser=false;tab=4},modifier=Modifier.heightIn(min=48.dp)) { Text("فتح الإعدادات") }
             }
             TextButton(onClick={sheet=false},modifier=Modifier.fillMaxWidth().heightIn(min=48.dp)) { Text("إلغاء",color=Palette.Muted) }
         }
@@ -249,7 +253,7 @@ internal fun AppScreen(incoming: String,clip: String?,permissionError: String,on
 @Composable private fun HomeTab(input: String,onInput: (String)->Unit,busy: Boolean,clip: String?,
                                permissionError: String,error: String,downloads: List<Download>,
                                onPaste: ()->Unit,onClip: (String)->Unit,onDismissClip: ()->Unit,
-                               onOpenPlatform: (String)->Unit,onConvert: ()->Unit,
+                               onOpenPlatform: (String)->Unit,
                                onShowAll: ()->Unit,onOpenDetail: (String)->Unit) {
     val active = downloads.filter { it.status in listOf(Status.RUNNING,Status.SAVING,Status.QUEUED,Status.PAUSED) }
         .sortedByDescending { it.created }.firstOrNull()
@@ -294,6 +298,29 @@ internal fun AppScreen(incoming: String,clip: String?,permissionError: String,on
                 "Instagram" to "https://www.instagram.com","Facebook" to "https://m.facebook.com"
             ).forEach { (label,url) -> Pill(label,false) { onOpenPlatform(url) } }
         } }
+        if(permissionError.isNotBlank()) item { Text(permissionError) }
+        if(error.isNotBlank()) item { FailurePanel(error) }
+        if(active != null) {
+            item { Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,
+                verticalAlignment=Alignment.CenterVertically) {
+                Text("قيد التحميل",style=MaterialTheme.typography.titleLarge)
+                TextButton(onClick=onShowAll,modifier=Modifier.heightIn(min=48.dp)) { Text("عرض الكل") }
+            } }
+            item { ActiveCard(active) { onOpenDetail(active.id) } }
+        }
+    }
+}
+
+@Composable private fun ConvertTab(downloads: List<Download>,onConvert: ()->Unit,
+                                    onOpenDetail: (String)->Unit,onOpenPlayer: (String)->Unit) {
+    val conversions = downloads.filter { it.selector == MediaRules.LOCAL_MP3_SELECTOR }
+        .sortedByDescending { it.created }
+    val active = conversions.filter { it.status in listOf(Status.RUNNING,Status.SAVING,Status.QUEUED,Status.PAUSED) }
+    val completed = conversions.filter { it.status == Status.COMPLETE }
+    val failed = conversions.filter { it.status in listOf(Status.FAILED,Status.CANCELED) }
+    LazyColumn(Modifier.widthIn(max=600.dp).fillMaxWidth(),contentPadding=PaddingValues(20.dp),
+        verticalArrangement=Arrangement.spacedBy(16.dp)) {
+        item { Text("تحويل",style=MaterialTheme.typography.headlineLarge) }
         item { Panel {
             Row(verticalAlignment=Alignment.CenterVertically,
                 horizontalArrangement=Arrangement.spacedBy(12.dp)) {
@@ -311,15 +338,17 @@ internal fun AppScreen(incoming: String,clip: String?,permissionError: String,on
             }
             PrimaryButton("اختر فيديو",onClick=onConvert,icon=R.drawable.ui_video)
         } }
-        if(permissionError.isNotBlank()) item { Text(permissionError) }
-        if(error.isNotBlank()) item { FailurePanel(error) }
-        if(active != null) {
-            item { Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,
-                verticalAlignment=Alignment.CenterVertically) {
-                Text("قيد التحميل",style=MaterialTheme.typography.titleLarge)
-                TextButton(onClick=onShowAll,modifier=Modifier.heightIn(min=48.dp)) { Text("عرض الكل") }
-            } }
-            item { ActiveCard(active) { onOpenDetail(active.id) } }
+        if(conversions.isEmpty()) item {
+            EmptyState("لا توجد تحويلات بعد","ستظهر هنا ملفات MP3 التي حوّلتها من فيديوهات جهازك.")
+        }
+        items(active,key={it.id}) { d -> ActiveCard(d) { onOpenDetail(d.id) } }
+        if(completed.isNotEmpty()) {
+            item { Text("مكتمل",style=MaterialTheme.typography.titleLarge) }
+            items(completed,key={it.id}) { d -> CompletedRow(d,{onOpenPlayer(d.uri)}) }
+        }
+        if(failed.isNotEmpty()) {
+            item { Text("تعذر التحويل",style=MaterialTheme.typography.titleLarge) }
+            items(failed,key={it.id}) { d -> FailedRow(d) }
         }
     }
 }
@@ -633,8 +662,8 @@ internal fun AppScreen(incoming: String,clip: String?,permissionError: String,on
         Column(Modifier.navigationBarsPadding()) {
             HorizontalDivider(color=Palette.Border)
             Row(Modifier.fillMaxWidth().height(76.dp)) {
-                val icons=listOf(R.drawable.ui_home,R.drawable.ui_globe,R.drawable.ui_download,R.drawable.ui_settings)
-                listOf("الرئيسية","المتصفح","التحميلات","الإعدادات").forEachIndexed { i,label ->
+                val icons=listOf(R.drawable.ui_home,R.drawable.ui_globe,R.drawable.ui_download,R.drawable.ui_convert,R.drawable.ui_settings)
+                listOf("الرئيسية","المتصفح","التحميلات","تحويل","الإعدادات").forEachIndexed { i,label ->
                     Column(Modifier.weight(1f).fillMaxHeight().selectable(selected==i,onClick={onSelect(i)},role=Role.Tab),
                         horizontalAlignment=Alignment.CenterHorizontally) {
                         Box(Modifier.width(32.dp).height(3.dp).clip(CircleShape).background(if(selected==i) Palette.Accent else Palette.Background))
