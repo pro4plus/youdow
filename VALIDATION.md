@@ -8,6 +8,15 @@
 - Compiled `LinkRules.kt` and `LinkRulesTest.kt` using Kotlin 2.1.20 outside Gradle and ran JUnit 4.13.2: **4 tests passed** (share-text parsing, rejecting non-web/credential-bearing URLs, exact YouTube host matching, and access-error classification). This does not compile the Android app.
 - Reviewed the manifest, permission gates, scoped storage publication and foreground-service timeout handling against Android documentation.
 
+## v2.3 changes (2026-12-20)
+
+- TikTok photo posts (منشور صور) download as an MP4 slideshow. yt-dlp's TikTok extractor has no image-carousel support (verified against current yt-dlp behaviour: `/photo/` links fail with "Unsupported URL", the `/video/` form returns only the sound, short links redirect to `/photo/` and fail the same way). `Extractor` detects all three entry points, reads `imagePost.images[]` + music from the post page's `__UNIVERSAL_DATA_FOR_REHYDRATION__` JSON (depth-bounded search, so scope renames do not break it), downloads images + sound (OkHttp bound to the Wi-Fi network when Wi-Fi-only is on), and assembles the MP4 with the bundled FFmpeg: concat demuxer, equal share of the sound per image (3s each with no sound, silent AAC track), canvas from the first image (even, capped 1920). The ffmpeg wrapper module exposes no execute API (verified in the shipped v2.2 APK's dex: `FFmpeg` has only `init`), so the app runs `nativeLibraryDir/libffmpeg.so` directly with the same `LD_LIBRARY_PATH` `YoutubeDL.init` computes — the same binary/env yt-dlp already uses for merging and MP3 extraction on the device. Pause/cancel destroys the FFmpeg process via a per-job registry. If the page cannot be read, inspection falls back to the sound-only preview.
+- Convert an on-device video to MP3: Home card «تحويل فيديو من الجهاز إلى صوت» → SAF picker (`video/*`, persistable read permission) → same queue/detail/history; file copied to staging, audio extracted with `libmp3lame -q:a 2`, published to Downloads. No-audio videos fail with a clear Arabic message. Wi-Fi-only does not gate conversion.
+- Home platform chips and Downloads filter pills scroll horizontally (they clipped their last item on narrow screens).
+- `MediaRules` (new, unit-tested): photo-post URL detection, /photo/→/video/ swap, photo URL recovery from extractor errors, per-image timing, canvas sizing, local title, FFmpeg stats parsing.
+- Unit tests: 38 total (was 31), all passing locally.
+- Not device-verified here: TikTok page fetch/parse against the live site, slideshow assembly, and local conversion all need the phone test. TikTok may serve a captcha page to some clients; the sound-only fallback covers that case.
+
 ## v2.2 changes (2026-11-25)
 
 - arm64-v8a only (`abiFilters`): the release APK drops from ~207 MB to ~65 MB. ffmpeg + Python/yt-dlp were bundled 4× (once per ABI, ~190 MB total); now only the arm64 copy ships. 32-bit and x86 devices are no longer supported.
