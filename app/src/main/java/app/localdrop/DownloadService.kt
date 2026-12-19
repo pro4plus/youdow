@@ -57,7 +57,10 @@ class DownloadService : Service() {
                         .forEach { directory(it.id).deleteRecursively() }
                 }
                 val next=store.items.value.firstOrNull { it.status == Status.QUEUED } ?: break
-                if(store.wifiOnly && !hasWifi()) {
+                // Converting an on-device video uses no network, so the
+                // Wi-Fi-only rule does not apply to it.
+                val needsNetwork = next.selector != MediaRules.LOCAL_MP3_SELECTOR
+                if(needsNetwork && store.wifiOnly && !hasWifi()) {
                     store.change(next.id) { it.copy(status=Status.PAUSED,message="يلزم اتصال واي فاي. اتصل ثم اضغط استئناف.") }
                     continue
                 }
@@ -75,7 +78,7 @@ class DownloadService : Service() {
                                 getSystemService(NotificationManager::class.java).notify(1,notification(current))
                             }
                         }
-                        if(store.wifiOnly && !hasWifi()) pause(next.id,"انقطع الواي فاي. اضغط استئناف بعد الاتصال.")
+                        if(needsNetwork && store.wifiOnly && !hasWifi()) pause(next.id,"انقطع الواي فاي. اضغط استئناف بعد الاتصال.")
                         // Repeated stop also covers pause during initialization, before the process exists.
                         if(store.get(next.id)?.status in listOf(Status.PAUSED,Status.CANCELED))
                             withContext(Dispatchers.IO) { app.engine.stop(next.id) }
