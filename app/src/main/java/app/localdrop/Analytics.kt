@@ -34,22 +34,27 @@ object AppAnalytics {
         runCatching { FirebaseCrashlytics.getInstance().recordException(e) }
     }
 
+    /** Platform label for events. On-device conversion jobs carry a content
+     *  URI instead of a web link; never log the provider authority. */
+    private fun platform(url: String): String =
+        if (url.startsWith("content://")) "local" else LinkRules.platformName(url)
+
     fun downloadStarted(context: Context, p: Preview, c: Choice) = log(context, "download_started") {
-        putString("platform", LinkRules.platformName(p.url))
+        putString("platform", platform(p.url))
         putString("quality", c.label)
         putString("format", if (c.mp3) "mp3" else "video")
         putString("fallback", if (p.fallback) "yes" else "no")
     }
 
     fun downloadCompleted(context: Context, d: Download) = log(context, "download_completed") {
-        putString("platform", LinkRules.platformName(d.url))
+        putString("platform", platform(d.url))
         putString("quality", d.qualityLabel)
         putString("format", if (d.mp3) "mp3" else "video")
         putString("fallback", if (d.fallback) "yes" else "no")
     }
 
     fun downloadFailed(context: Context, d: Download, e: Exception) = log(context, "download_failed") {
-        putString("platform", LinkRules.platformName(d.url))
+        putString("platform", platform(d.url))
         putString("format", if (d.mp3) "mp3" else "video")
         putString("reason", e.javaClass.simpleName)
     }
@@ -72,7 +77,7 @@ object AppAnalytics {
     }
 
     fun fileShared(context: Context, d: Download) = log(context, "file_shared") {
-        putString("platform", LinkRules.platformName(d.url))
+        putString("platform", platform(d.url))
         putString("format", if (d.mp3) "mp3" else "video")
     }
 }
