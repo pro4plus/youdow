@@ -74,7 +74,9 @@ class MainActivity : ComponentActivity() {
             LocalDropTheme {
                 AppScreen(incoming,clipboardUrl,permissionError,
                     onClip={ incoming=it; clipboardUrl=null },onDismissClip={clipboardUrl=null},
-                    enqueue={ p,c -> withPermissions { app.store.add(p,c); DownloadService.command(this) } })
+                    enqueue={ p,c -> withPermissions { app.store.add(p,c); DownloadService.command(this) } },
+                    enqueueLocal={ title,uri,size -> withPermissions {
+                        app.store.addLocal(title,uri,size); DownloadService.command(this) } })
             }
             }
         }
