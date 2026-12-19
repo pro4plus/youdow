@@ -29,16 +29,58 @@ object MediaRules {
         return host == "tiktok.com" || host.endsWith(".tiktok.com")
     }
 
-    /** True for a canonical TikTok photo-post link (…/@user/photo/<id>). */
+    /** True for a canonical TikTok photo-post link (…/@user/photo/<id>),
+     *  with or without share parameters (?_r=1&_t=…). */
     fun isPhotoPostUrl(url: String): Boolean {
         if (!isTikTokHost(url)) return false
         val path = runCatching { URI(url).path }.getOrNull().orEmpty()
-        return path.contains("/photo/")
+        return path.split('/').contains("photo")
+    }
+
+    /** True for a TikTok share/short link whose post kind is hidden until
+     *  the redirect resolves: vm./vt. subdomains and tiktok.com/t/… paths. */
+    fun isShortLink(url: String): Boolean {
+        val uri = runCatching { URI(url) }.getOrNull() ?: return false
+        val host = uri.host?.lowercase() ?: return false
+        if (!isTikTokHost(url)) return false
+        if (host == "vm.tiktok.com" || host == "vt.tiktok.com") return true
+        val segments = uri.path.orEmpty().split('/').filter { it.isNotEmpty() }
+        return segments.firstOrNull() == "t"
     }
 
     /** The /video/ form of a photo-post link: yt-dlp accepts it and returns
-     *  the post's sound; the page itself carries the image list. */
-    fun videoUrl(url: String): String = url.replace("/photo/", "/video/")
+     *  the post's sound; the page itself carries the image list. Share
+     *  parameters are dropped so the canonical form is clean. Non-photo
+     *  links pass through untouched. */
+    fun videoUrl(url: String): String {
+        if (!isPhotoPostUrl(url)) return url
+        val uri = runCatching { URI(url) }.getOrNull() ?: return url.replace("/photo/", "/video/")
+        val path = uri.path.split('/').joinToString("/") { if (it == "photo") "video" else it }
+        return runCatching {
+            URI(uri.scheme?.lowercase() ?: "https", null, uri.host?.lowercase(),
+                -1, path, null, null).toASCIIString()
+        }.getOrDefault(url.replace("/photo/", "/video/"))
+    }
+
+    /** True when yt-dlp rejected the link outright instead of inspecting
+     *  it — the signature of a photo post reached through a short link. */
+    fun looksUnsupported(message: String?): Boolean =
+        message.orEmpty().contains("unsupported url", ignoreCase = true)
+
+    /** Whether a failed TikTok inspection should be retried as a photo
+     *  post: yt-dlp said "Unsupported URL", or its error printed the
+     *  canonical /photo/ URL it landed on after the redirect. */
+    fun needsPhotoRescue(url: String, message: String?): Boolean =
+        isTikTokHost(url) && (looksUnsupported(message) || photoUrlInError(message.orEmpty()) != null)
+
+    /** Ordered, de-duplicated canonical candidates for the photo-post
+     *  rescue: the /photo/ URL recovered from yt-dlp's error first, then
+     *  the redirect-resolved URL, then the original link. TikTok hosts
+     *  only — a stray URL in an error message must never be fetched. */
+    fun canonicalCandidates(original: String, errorMessage: String?, resolved: String?): List<String> =
+        listOfNotNull(photoUrlInError(errorMessage.orEmpty()), resolved, original)
+            .filter { isTikTokHost(it) }
+            .distinct()
 
     private val PHOTO_URL_IN_TEXT =
         Regex("""https?://(?:[a-z0-9-]+\.)*tiktok\.com/[^\s<>"']*?/photo/[^\s<>"']*""", RegexOption.IGNORE_CASE)
