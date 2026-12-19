@@ -135,8 +135,14 @@ class Extractor(private val context: Context) {
             } catch(e: Exception) {
                 if(e is kotlinx.coroutines.CancellationException) throw e
                 // Page unreadable (captcha, layout change): the sound alone
-                // is still better than a dead end.
-                return@withLock inspectOnce(MediaRules.videoUrl(url))
+                // is still better than a dead end — and never the raw
+                // "Unsupported URL" error yt-dlp gives for /photo/ links.
+                try {
+                    return@withLock inspectOnce(MediaRules.videoUrl(url))
+                } catch(soundError: Exception) {
+                    if(soundError is kotlinx.coroutines.CancellationException) throw soundError
+                    throw IllegalStateException("تعذر قراءة منشور الصور من تيك توك.", soundError)
+                }
             }
         }
         try {
@@ -145,21 +151,26 @@ class Extractor(private val context: Context) {
             // /video/ link or a short link that resolved there. Upgrade it
             // to the slideshow when the page carries the images.
             if (MediaRules.isTikTokHost(url) && p.choices.all { it.selector == "bestaudio" }) {
-                try { return@withLock inspectPhotoPost(url) }
+                val canonical = resolveCanonical(url) ?: url
+                try { return@withLock inspectPhotoPost(canonical) }
                 catch(e: Exception) {
                     if(e is kotlinx.coroutines.CancellationException) throw e
+                    // Keep the sound preview, but point it at the canonical
+                    // /video/ URL: downloading MP3 from the short link
+                    // would hit the same "Unsupported URL" failure.
+                    return@withLock p.copy(url = MediaRules.videoUrl(canonical))
                 }
             }
             p
         } catch(e: Exception) {
             if(e is kotlinx.coroutines.CancellationException) throw e
-            // Short link to a photo post: yt-dlp followed the redirect and
-            // printed the canonical /photo/ URL in its "Unsupported URL" error.
-            MediaRules.photoUrlInError(e.message.orEmpty())?.let { photoUrl ->
-                try { return@withLock inspectPhotoPost(photoUrl) }
-                catch(photoError: Exception) {
-                    if(photoError is kotlinx.coroutines.CancellationException) throw photoError
-                }
+            // Photo post behind a short link (vm./vt.tiktok.com, /t/…):
+            // yt-dlp followed the redirect to the /photo/ URL and rejected
+            // it as unsupported. Resolve the redirect ourselves, read the
+            // images from the page, and fall back to the sound alone —
+            // the raw extractor error must never reach the user here.
+            if (MediaRules.needsPhotoRescue(url, e.message)) {
+                return@withLock rescuePhotoPost(url, e)
             }
             var lastError: Exception = e
             // "No formats" usually means the bundled extractor is outdated for
@@ -193,13 +204,65 @@ class Extractor(private val context: Context) {
 
     // ---- TikTok photo posts -------------------------------------------------
 
+    /** Follow a TikTok share link's redirects and return the canonical URL
+     *  it lands on (…/@user/photo/<id>?_r=1&_t=… for a photo post), or null
+     *  when the redirect cannot be resolved. HEAD first so no page body is
+     *  downloaded; some edges refuse HEAD, so GET is the fallback. */
+    private fun resolveCanonical(url: String): String? {
+        for (head in listOf(true, false)) {
+            try {
+                val builder = Request.Builder().url(url)
+                    .header("User-Agent", USER_AGENT)
+                    .header("Accept-Language", "en-US,en;q=0.9")
+                if (head) builder.head()
+                http.newCall(builder.build()).execute().use { response ->
+                    val finalUrl = response.request.url.toString()
+                    if (response.isSuccessful && MediaRules.isTikTokHost(finalUrl))
+                        return finalUrl
+                }
+            } catch(e: Exception) {
+                if(e is kotlinx.coroutines.CancellationException) throw e
+            }
+        }
+        return null
+    }
+
+    /** yt-dlp rejected a TikTok link as unsupported: treat it as a photo
+     *  post whatever form it arrived in. Try the slideshow from every
+     *  canonical candidate, then the sound alone via the /video/ form.
+     *  Worst case is a clear Arabic message, never the raw error. */
+    private fun rescuePhotoPost(url: String, cause: Exception): Preview {
+        val candidates = MediaRules.canonicalCandidates(url, cause.message, resolveCanonical(url))
+        var lastError: Exception = cause
+        for (candidate in candidates) {
+            try {
+                return inspectPhotoPost(candidate)
+            } catch(e: Exception) {
+                if(e is kotlinx.coroutines.CancellationException) throw e
+                lastError = e
+            }
+        }
+        for (candidate in candidates) {
+            try {
+                return inspectOnce(MediaRules.videoUrl(candidate))
+            } catch(e: Exception) {
+                if(e is kotlinx.coroutines.CancellationException) throw e
+                lastError = e
+            }
+        }
+        throw IllegalStateException("تعذر قراءة منشور الصور من تيك توك.", lastError)
+    }
+
     private fun inspectPhotoPost(url: String): Preview {
-        val post = fetchPhotoPost(url, http)
+        // A short link hides the canonical URL the MP3 choice and the
+        // slideshow job need; resolve it before building the preview.
+        val canonical = if (MediaRules.isShortLink(url)) resolveCanonical(url) ?: url else url
+        val post = fetchPhotoPost(canonical, http)
         val choices = listOf(
             Choice(MediaRules.SLIDESHOW_SELECTOR, "فيديو صور · MP4"),
             Choice("bestaudio", "صوت · MP3", true),
         )
-        return Preview(MediaRules.videoUrl(url), post.title, post.thumbnail,
+        return Preview(MediaRules.videoUrl(canonical), post.title, post.thumbnail,
             post.musicDurationSec, choices, false)
     }
 
@@ -357,7 +420,11 @@ class Extractor(private val context: Context) {
         if (audioFile == null) {
             requireStillRunning(d.id)
             audioFile = runCatching {
-                val r = base(d.url).apply {
+                // The job URL may still be a short link (blind download);
+                // yt-dlp only accepts the canonical /video/ form.
+                val canonical = if (MediaRules.isShortLink(d.url))
+                    resolveCanonical(d.url) ?: d.url else d.url
+                val r = base(MediaRules.videoUrl(canonical)).apply {
                     addOption("-f", "bestaudio/best")
                     addOption("-o", File(dir, "audio.%(ext)s").absolutePath)
                     addOption("--newline"); addOption("--progress")
@@ -592,9 +659,32 @@ class Extractor(private val context: Context) {
         // The two v2.3 job kinds run FFmpeg directly; everything else is the
         // yt-dlp path below, unchanged.
         when (d.selector) {
-            MediaRules.SLIDESHOW_SELECTOR -> return@withLock downloadSlideshow(d, dir, onProgress)
+            MediaRules.SLIDESHOW_SELECTOR -> {
+                try {
+                    return@withLock downloadSlideshow(d, dir, onProgress)
+                } catch(e: Exception) {
+                    if(e is kotlinx.coroutines.CancellationException ||
+                        e is YoutubeDL.CanceledException) throw e
+                    // Blind download of a TikTok link that turned out to be
+                    // a normal video (no imagePost on the page): download
+                    // it the usual way instead of failing. A real photo
+                    // post whose page is unreadable keeps the clear
+                    // Arabic message from fetchPhotoPost.
+                    val canonical = resolveCanonical(d.url) ?: d.url
+                    if (MediaRules.isPhotoPostUrl(canonical) ||
+                        context.app.store.get(d.id)?.status != Status.RUNNING) throw e
+                    return@withLock downloadYtDlp(
+                        d.copy(url = canonical, selector = "bestvideo+bestaudio/best", mp3 = false),
+                        dir, onProgress)
+                }
+            }
             MediaRules.LOCAL_MP3_SELECTOR -> return@withLock convertLocal(d, dir, onProgress)
         }
+        downloadYtDlp(d, dir, onProgress)
+    } }
+
+    // Caller holds lock.
+    private fun downloadYtDlp(d: Download, dir: File, onProgress: (Int)->Unit): File {
         ensureUpdated()
         val sourceAddress = if(context.app.store.wifiOnly) {
             val cm=context.getSystemService(ConnectivityManager::class.java)
@@ -643,7 +733,7 @@ class Extractor(private val context: Context) {
         val output = File(dir,"result.txt").readLines().lastOrNull { it.isNotBlank() }
             ?: error("No output file")
         File(output).also { require(it.isFile && it.length()>0 && it.canonicalFile.parentFile == dir.canonicalFile) }
-    } }
+    }
     fun stop(id: String) {
         YoutubeDL.getInstance().destroyProcessById(id)
         ffmpegProcesses.remove(id)?.destroy()
